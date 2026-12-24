@@ -733,7 +733,8 @@ static bool rna_path_read_palette_pixels(const PointerRNA &owner, void *dest, co
     return false;
   }
   const bool matches = ibuf->x == tile->gen_x && ibuf->y == tile->gen_y &&
-                       ibuf->channels == 4 && ibuf->float_buffer.data != nullptr;
+                       ibuf->channels == 4 && ibuf->planes == 32 &&
+                       ibuf->float_buffer.data != nullptr;
   if (matches) {
     memmove(dest, ibuf->float_buffer.data, sizeof(float) * size_t(length));
   }
