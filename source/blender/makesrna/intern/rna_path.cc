@@ -24,13 +24,17 @@
 #include "BKE_attribute_storage.hh"
 #include "BKE_idprop.hh"
 #include "BKE_idtype.hh"
+#include "BKE_image.hh"
 #include "BKE_layer.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_mesh_types.hh"
 
 #include "DNA_ID.h" /* For ID properties. */
+#include "DNA_image_types.h"
 #include "DNA_layer_types.h"
 #include "DNA_mesh_types.h"
+
+#include "IMB_imbuf_types.hh"
 
 #include "MEM_guardedalloc.h"
 
@@ -702,6 +706,41 @@ bool RNA_path_resolve_static(
   return rna_path_parse(ptr, path, r_ptr, r_prop, r_index, nullptr, nullptr, true, true);
 }
 
+/* Image.pixels is dynamic. The normal RNA length and read callbacks can load an
+ * image twice. Only inspect an already resident, single-buffer generated palette.
+ * Hold one reference from the shape checks through the final copy. */
+static bool rna_path_read_palette_pixels(const PointerRNA &owner, void *dest, const int length)
+{
+  constexpr int max_texels = 3000;
+  if (owner.type != RNA_Image || owner.data != owner.owner_id || length <= 0 ||
+      length > 4 * max_texels)
+  {
+    return false;
+  }
+  Image *image = static_cast<Image *>(owner.data);
+  const ImageTile *tile = static_cast<const ImageTile *>(image->tiles.first);
+  if (image->source != IMA_SRC_GENERATED || image->type != IMA_TYPE_UV_TEST ||
+      ID_IS_LINKED(&image->id) || image->filepath[0] || image->packedfiles.first ||
+      image->views.first || (image->flag & IMA_USE_VIEWS) || !tile || tile->next ||
+      tile->gen_type != IMA_GENTYPE_BLANK || !(tile->gen_flag & IMA_GEN_FLOAT) ||
+      tile->gen_x <= 0 || tile->gen_y <= 0 || tile->gen_x > max_texels / tile->gen_y ||
+      tile->gen_x * tile->gen_y * 4 != length)
+  {
+    return false;
+  }
+  ImBuf *ibuf = BKE_image_get_first_ibuf(image);
+  if (!ibuf) {
+    return false;
+  }
+  const bool matches = ibuf->x == tile->gen_x && ibuf->y == tile->gen_y &&
+                       ibuf->channels == 4 && ibuf->float_buffer.data != nullptr;
+  if (matches) {
+    memmove(dest, ibuf->float_buffer.data, sizeof(float) * size_t(length));
+  }
+  BKE_image_release_ibuf(image, ibuf, nullptr);
+  return matches;
+}
+
 bool RNA_path_read_array_static(const PointerRNA *root,
                                 const char *path,
                                 const RawPropertyType type,
@@ -738,13 +777,22 @@ bool RNA_path_read_array_static(const PointerRNA *root,
     }
     return true;
   }
-  /* These fixed native getters provide every float array in the captured display plan. */
+  if (property == &rna_Image_pixels) {
+    return type == PROP_RAW_FLOAT && rna_path_read_palette_pixels(owner, dest, length);
+  }
+  /* Only admit fixed native getters used by the captured display plan. */
   if (type != PROP_RAW_FLOAT ||
       !ELEM(property,
             &rna_Object_matrix_world,
             &rna_Material_diffuse_color,
             &rna_NodeSocketColor_default_value,
-            &rna_NodeSocketVector_default_value) ||
+            &rna_NodeSocketVector_default_value,
+            &rna_ColorMapping_blend_color,
+            &rna_TexMapping_translation,
+            &rna_TexMapping_rotation,
+            &rna_TexMapping_scale,
+            &rna_TexMapping_min,
+            &rna_TexMapping_max) ||
       RNA_property_array_length(&owner, property) != length)
   {
     return false;
